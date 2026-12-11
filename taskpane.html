@@ -389,6 +389,18 @@ function firstName(prov){
   const tok = p.trim().split(/\s+/)[0] || '';
   return tok ? tok[0].toUpperCase() + tok.slice(1).toLowerCase() : '';
 }
+// credentials at the end of the name ("Rivera, Jordan MD", "RIVERA JORDAN MD, PHD"); always leaves two name words, so a surname like Do stays a name
+function credsOf(prov){
+  const t = String(prov || '').toUpperCase().replace(/[,]/g, ' ').split(/\s+/).filter(Boolean); const out = [];
+  while (t.length > 2 && new RegExp('^' + CREDS.source + '$', 'i').test(t[t.length - 1])) out.push(t.pop().replace(/\.$/, ''));
+  return out;
+}
+function lastName(prov){
+  let p = String(prov || '').replace(CREDS, '').replace(/[.,\s]+$/, '').trim();
+  if (p.includes(',')) p = p.split(',')[0];
+  else { const t = p.split(/\s+/); p = t.length >= 2 && p === p.toUpperCase() ? t[0] : t[t.length - 1]; } // portal style: LAST FIRST
+  return String(p || '').trim().split(/\s+/).map(w => w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : '').join(' ');
+}
 const splitEmails = s => String(s || '').split(/[;,\s]+/).map(x => x.trim()).filter(x => /@/.test(x));
 const uniq = arr => { const seen = new Set(); return arr.filter(x => { const k = x.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); };
 
@@ -1327,6 +1339,69 @@ function carryIds(){
   const ids = [...live].filter(id => { const n = noteRec(id); const st = statusOf(id); return n && st !== CLEARED && (n.note || n.flag || st !== 'Needs review'); });
   return { live, ids, rcs: Object.values(S.reclass).filter(r => live.has(r.id)), pvs: Object.values(S.reprov).filter(r => live.has(r.id)) };
 }
+// ----- settings ride along: provider / clinic contacts and email settings come forward with the notes -----
+// Settings live in each workbook, so a new day's workbook started empty. They're read back from yesterday's workbook
+// (its saved add-in settings) or from the IR Settings tab of the notes file. Anything already set in this workbook stays.
+const CFG_TAB = 'IR Settings', CFG_HDR = ['Setting', 'Part', 'Value'];
+const CFG_CARRY = ['providers', 'clinics', 'ccAlways', 'ccClinic', 'supDefault', 'signoff', 'provIntro', 'clinicIntro', 'disclaimer', 'rptTo', 'rptCc', 'rptSubject', 'erIntro', 'erKeep', 'codify', 'focusKw', 'ctrl', 'route', 'rename', 'irDecide', 'facs', 'dir', 'dirAt', 'dirName'];
+function cfgRows(){ // JSON per setting, split under Excel's 32,767-character cell limit
+  const rows = [CFG_HDR];
+  for (const k of CFG_CARRY){ if (S.cfg[k] === undefined) continue; const j = JSON.stringify(S.cfg[k]); for (let i = 0, n = 1; i < j.length; i += 30000, n++) rows.push([k, n, j.slice(i, i + 30000)]); }
+  return rows;
+}
+function readCfgTab(v){
+  const hi = findHeader(v, ['setting', 'part', 'value']); if (hi < 0) return null;
+  const H = v[hi], cK = hcol(H, 'setting'), cP = hcol(H, 'part'), cV = hcol(H, 'value'), parts = {};
+  for (const r of v.slice(hi + 1)){ const k = String(r[cK] ?? '').trim(); if (k) (parts[k] = parts[k] || []).push([+r[cP] || 0, String(r[cV] ?? '')]); }
+  const out = {}; for (const [k, ps] of Object.entries(parts)){ try { out[k] = JSON.parse(ps.sort((a, b) => a[0] - b[0]).map(p => p[1]).join('')); } catch {} }
+  return Object.keys(out).length ? out : null;
+}
+// a saved workbook keeps the add-in's settings in xl/webextensions/webextension*.xml as <we:property name="irCfg" value="(JSON)"/>
+const xmlDecode = s => s.replace(/&(#x[0-9a-f]+|#\d+|quot|amp|lt|gt|apos);/gi, (m, e) => e[0] === '#' ? String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : +e.slice(1)) : ({ quot: '"', amp: '&', lt: '<', gt: '>', apos: "'" })[e.toLowerCase()]);
+function readCfgDoc(buf){
+  try {
+    const z = XLSX.CFB.read(new Uint8Array(buf), { type: 'array' });
+    for (const p of z.FullPaths || []){
+      if (!/webextensions\/webextension\d*\.xml$/i.test(p)) continue;
+      const f = XLSX.CFB.find(z, p); if (!f || !f.content) continue;
+      const xml = new TextDecoder().decode(f.content);
+      for (const m of xml.matchAll(/<(?:\w+:)?property\b([^>]*)>/g)){
+        const at = n => { const a = m[1].match(new RegExp('\\b' + n + '="([^"]*)"')); return a ? xmlDecode(a[1]) : null; };
+        if (at('name') !== 'irCfg') continue;
+        let c = JSON.parse(at('value') || 'null'); if (typeof c === 'string') c = JSON.parse(c);
+        if (c && typeof c === 'object') return c;
+      }
+    }
+  } catch (e){ console.warn('settings not read from file', e); }
+  return null;
+}
+// fills what this workbook doesn't have; contacts field by field, and a field typed here by hand is never replaced
+function mergeCfg(inc){
+  if (!inc || typeof inc !== 'object') return 0;
+  const c = S.cfg; let n = 0; const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  for (const bag of ['providers', 'clinics']){
+    const cur = Object.assign({}, c[bag]);
+    for (const [name, x] of Object.entries(inc[bag] || {})){
+      if (!x || typeof x !== 'object') continue;
+      const h = Object.assign({}, cur[name]), man = Object.assign({}, h.manual), xman = x.manual || {}; let got = false;
+      for (const [f, v] of Object.entries(x)){
+        if (f === 'manual' || v === '' || v == null) continue;
+        const empty = h[f] === undefined || h[f] === '' || h[f] === null;
+        if (empty || (!man[f] && xman[f] && !same(h[f], v))){ h[f] = v; if (xman[f]) man[f] = true; got = true; }
+      }
+      if (got){ if (Object.keys(man).length) h.manual = man; cur[name] = h; n++; }
+    }
+    c[bag] = cur;
+  }
+  for (const k of ['ctrl', 'route', 'rename', 'irDecide']){ const m = Object.assign({}, inc[k] || {}, c[k]); if (!same(m, c[k])){ c[k] = m; n++; } }
+  if (Array.isArray(inc.facs)){ const u = [...new Set([...knownFacs(), ...inc.facs])].sort(byName); if (u.length !== knownFacs().length){ c.facs = u; n++; } }
+  if (Array.isArray(inc.dir) && inc.dir.length && (!(c.dir || []).length || String(inc.dirAt || '') > String(c.dirAt || ''))){ c.dir = inc.dir; c.dirAt = inc.dirAt; c.dirName = inc.dirName; n++; }
+  for (const k of ['ccAlways', 'ccClinic', 'supDefault', 'signoff', 'provIntro', 'clinicIntro', 'disclaimer', 'rptTo', 'rptCc', 'rptSubject', 'erIntro', 'erKeep', 'codify', 'focusKw']){
+    if (inc[k] === undefined || inc[k] === null || inc[k] === '') continue;
+    const v = c[k]; if ((v === undefined || v === null || v === '' || same(v, DEFAULTS[k])) && !same(v, inc[k])){ c[k] = inc[k]; n++; }
+  }
+  return n;
+}
 function saveBlob(data, name, type){
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type })); a.download = name; document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
@@ -1338,21 +1413,25 @@ async function downloadNotes(){
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([NOTES_HDR, ...ids.map(noteRow)]), NOTES_TAB);
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([RC_HDR, ...rcs.map(rcRow)]), RC_TAB);
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([PV_HDR, ...pvs.map(pvRow)]), PV_TAB);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(cfgRows()), CFG_TAB);
     const name = `IR Notes ${fmtShort(today())}.xlsx`;
     saveBlob(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }), name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     S._dlAt = new Date();
-    toast('ok', `Downloaded ${esc(name)}: ${ids.length} worked incident${ids.length === 1 ? '' : 's'}, ${rcs.length} reclassification${rcs.length === 1 ? '' : 's'}, ${pvs.length} provider change${pvs.length === 1 ? '' : 's'}. Keep it with the IR files on OneDrive / SharePoint. If nothing downloaded, save this workbook instead: its ${NOTES_TAB} tab merges the same way.`);
+    toast('ok', `Downloaded ${esc(name)}: ${ids.length} worked incident${ids.length === 1 ? '' : 's'}, ${rcs.length} reclassification${rcs.length === 1 ? '' : 's'}, ${pvs.length} provider change${pvs.length === 1 ? '' : 's'}, plus provider and clinic contacts. Keep it with the IR files on OneDrive / SharePoint. If nothing downloaded, save this workbook instead: its ${NOTES_TAB} tab merges the same way.`);
   } catch (e){ console.error(e); toast('bad', 'Couldn\'t make the notes file: ' + esc(e.message || e)); }
 }
 // live = the Incident IDs on the report being carried into (defaults to the Worklist's rows)
 async function mergeNotes(file, live){
     await loadXLSX();
-    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false });
-    const notes = {}, rcs = {}, pvs = {};
-    for (const n of wb.SheetNames){ const v = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: false, defval: '' }); readNotesInto(v, notes); readRcInto(v, rcs); readPvInto(v, pvs); }
-    if (!Object.keys(notes).length && !Object.keys(rcs).length && !Object.keys(pvs).length) throw new Error(`${file.name} has no notes in it. Use yesterday's worked IR workbook (Incident ID, Status and Notes columns) or the IR Notes file from the EOD email.`);
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: 'array', cellDates: false });
+    const notes = {}, rcs = {}, pvs = {}; let inc = null;
+    for (const n of wb.SheetNames){ const v = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: false, defval: '' }); if (n === CFG_TAB){ inc = readCfgTab(v); continue; } readNotesInto(v, notes); readRcInto(v, rcs); readPvInto(v, pvs); }
+    inc = inc || readCfgDoc(buf); // a worked workbook: its own saved settings
+    if (!Object.keys(notes).length && !Object.keys(rcs).length && !Object.keys(pvs).length && !inc) throw new Error(`${file.name} has no notes in it. Use yesterday's worked IR workbook (Incident ID, Status and Notes columns) or the IR Notes file from the EOD email.`);
     live = live || new Set(S.rows.map(r => r.id).filter(Boolean)); const onReport = id => !live.size || live.has(id);
-    const res = { notes: 0, newerHere: 0, gone: 0, rc: 0, pv: 0 }; const ids = [], rcList = [], pvList = [];
+    const res = { notes: 0, newerHere: 0, gone: 0, rc: 0, pv: 0, cfg: mergeCfg(inc) }; const ids = [], rcList = [], pvList = [];
+    if (res.cfg) try { await saveCfg(); } catch (e){ console.error(e); }
     for (const [id, r] of Object.entries(notes)){
       if (!onReport(id)){ res.gone++; continue; }
       if (newer(r, S.notes[id]) || (!S.notes[id] || (!S.notes[id].note && !S.notes[id].flag && statusOf(id) === 'Needs review'))){ S.notes[id] = r; ids.push(id); res.notes++; } else res.newerHere++;
@@ -1385,6 +1464,7 @@ async function mergeNotesFile(file){
         <tr><td>Statuses / notes / flags carried forward</td><td style="text-align:right;font-weight:700">${res.notes}</td></tr>
         <tr><td>Reclassifications carried forward</td><td style="text-align:right;font-weight:700">${res.rc}</td></tr>
         <tr><td>Provider changes carried forward</td><td style="text-align:right;font-weight:700">${res.pv}</td></tr>
+        ${res.cfg ? `<tr><td>Contacts and email settings carried forward</td><td style="text-align:right;font-weight:700">${res.cfg}</td></tr>` : ''}
         ${res.newerHere ? `<tr><td class="muted">Kept this workbook's newer note</td><td style="text-align:right">${res.newerHere}</td></tr>` : ''}
         ${res.gone ? `<tr><td class="muted">Dropped off the report (not carried)</td><td style="text-align:right">${res.gone}</td></tr>` : ''}
       </tbody></table>
@@ -1411,6 +1491,14 @@ function progressEmail(){
 }
 
 function provContact(p){ return S.cfg.providers[p] || {}; }
+// MDs and DOs (by the credential on the portal name, or Physician in the HR directory) are always "Dr. Last" in emails
+const isDoctor = p => credsOf(p).some(c => c === 'MD' || c === 'DO') || provContact(p).role === 'Physician';
+const drName = p => 'Dr. ' + (provContact(p).last || lastName(p));
+function provGreet(p){
+  const g = String(provContact(p).greet || '').trim();
+  if (isDoctor(p)) return /^dr\.?\s/i.test(g) ? g : drName(p);
+  return g || firstName(p) || 'there';
+}
 // ---------- provider directory (HR export: First name, Last name, Work email, Title, Location, Region, Employee status) ----------
 const DIR_LOC = { 'san francisco': 'Post', 'san francisco - castro': 'Castro Street', 'roseville - sierra college': 'Sierra College', 'oakland iv': 'Oakland', 'remote': '', 'southern california': '' };
 const dirClinic = g => { const k = norm(g); return k in DIR_LOC ? DIR_LOC[k] : String(g ?? '').trim(); };
@@ -1462,7 +1550,7 @@ function applyDirectory(){
     if (!m){ out.none++; P[p] = Object.assign(cur, { dirNote: 'not in directory' }); continue; }
     const d = m.d; out.filled++; if (m.note) out.check++;
     if (!man.email) cur.email = d.email; if (!man.greet) cur.greet = dirGreet(d);
-    Object.assign(cur, { home: dirClinic(d.loc), homeRaw: d.loc, role: d.role, title: d.title, status: d.status, dirName: titleCase(d.first + ' ' + d.last), dirNote: m.note });
+    Object.assign(cur, { last: titleCase(d.last), home: dirClinic(d.loc), homeRaw: d.loc, role: d.role, title: d.title, status: d.status, dirName: titleCase(d.first + ' ' + d.last), dirNote: m.note });
     P[p] = cur;
   }
   S.cfg.providers = P; return out;
@@ -1555,7 +1643,7 @@ function setHTML(){
         <span class="small muted">${(c.dir || []).length ? `${c.dir.length} providers from ${esc(c.dirName || 'directory')} · ${new Date(c.dirAt).toLocaleDateString()}` : 'Fills each provider\'s email, greeting (Dr. Last for physicians, first name otherwise) and home clinic. Anything you type below is kept.'}</span></div>
       <h3>Provider contacts</h3>
       <div class="tblwrap"><table class="set"><thead><tr><th>Provider (as on the tab)</th><th>Home clinic · clinics with items</th><th>Email</th><th>Greeting</th><th>Supervisor cc</th><th>Practice leader cc</th></tr></thead><tbody>
-        ${provs.map(p => { const x = c.providers[p] || {}; return `<tr><td>${esc(p)}${x.dirName ? `<div class="small muted">${esc(x.dirName)}${x.title ? ' · ' + esc(x.title) : ''}${x.status && x.status !== 'ACTIVE' ? ' · <span class="badText">' + esc(titleCase(x.status)) + '</span>' : ''}</div>` : ''}${x.dirNote ? `<div class="small warnText">${esc(x.dirNote)}</div>` : ''}</td><td class="small"><b>${esc(x.home || (x.homeRaw ? x.homeRaw : '—'))}</b><div class="muted">${esc(provClinics(p))}</div></td><td><input class="fld" data-prov="${esc(p)}" data-k="email" value="${esc(x.email)}" aria-label="Email for ${esc(p)}"></td><td><input class="fld" data-prov="${esc(p)}" data-k="greet" value="${esc(x.greet)}" placeholder="${esc(firstName(p))}" style="max-width:110px" aria-label="Greeting"></td><td><input class="fld" data-prov="${esc(p)}" data-k="sup" value="${esc(x.sup)}" placeholder="default" aria-label="Supervisor"></td><td><input class="fld" data-prov="${esc(p)}" data-k="leader" value="${esc(x.leader)}" placeholder="if other office" aria-label="Practice leader"></td></tr>`; }).join('') || '<tr><td colspan="6" class="empty">Providers with signature items appear here.</td></tr>'}
+        ${provs.map(p => { const x = c.providers[p] || {}; return `<tr><td>${esc(p)}${x.dirName ? `<div class="small muted">${esc(x.dirName)}${x.title ? ' · ' + esc(x.title) : ''}${x.status && x.status !== 'ACTIVE' ? ' · <span class="badText">' + esc(titleCase(x.status)) + '</span>' : ''}</div>` : ''}${x.dirNote ? `<div class="small warnText">${esc(x.dirNote)}</div>` : ''}</td><td class="small"><b>${esc(x.home || (x.homeRaw ? x.homeRaw : '—'))}</b><div class="muted">${esc(provClinics(p))}</div></td><td><input class="fld" data-prov="${esc(p)}" data-k="email" value="${esc(x.email)}" aria-label="Email for ${esc(p)}"></td><td><input class="fld" data-prov="${esc(p)}" data-k="greet" value="${esc(x.greet)}" placeholder="${esc(isDoctor(p) ? drName(p) : firstName(p))}" style="max-width:110px" aria-label="Greeting"></td><td><input class="fld" data-prov="${esc(p)}" data-k="sup" value="${esc(x.sup)}" placeholder="default" aria-label="Supervisor"></td><td><input class="fld" data-prov="${esc(p)}" data-k="leader" value="${esc(x.leader)}" placeholder="if other office" aria-label="Practice leader"></td></tr>`; }).join('') || '<tr><td colspan="6" class="empty">Providers with signature items appear here.</td></tr>'}
       </tbody></table></div></div>
     ${!isAdmin() ? '' : `<div class="card"><h2>Clinic action lists</h2>
       <label class="lbl" for="ccClinic">Always cc on clinic emails</label><input class="fld" id="ccClinic" data-cfg="ccClinic" value="${esc(c.ccClinic)}">
@@ -1594,7 +1682,7 @@ const footText = () => `\n\nThank you,${S.cfg.signoff ? '\n' + S.cfg.signoff : '
 const wrap = inner => `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#2b2622;line-height:1.45">${inner}</div>`;
 function provEmail(p){
   const rs = sorted(ctrlRows().filter(r => r.prov === p && routeOf(r.desc) === 'provider'));
-  const { to, cc } = provRecipients(p); const greet = provContact(p).greet || firstName(p) || 'there';
+  const { to, cc } = provRecipients(p); const greet = provGreet(p);
   const cols = [['Patient', pt], ['MRN', r => r.mrn], ['DOS', r => fmtD(r.dos)], ['Description', r => r.desc]];
   if (new Set(rs.map(r => r.fac)).size > 1) cols.push(['Location', r => r.fac]);
   const html = wrap(`<p style="margin:0 0 8px">Hi ${esc(greet)},</p><p style="margin:0">${esc(S.cfg.provIntro)}</p>${tableHTML(cols, rs)}${footHTML()}`);
@@ -1663,7 +1751,7 @@ function editContact(kind, name){
   const isP = kind === 'p'; const x = (isP ? S.cfg.providers : S.cfg.clinics)[name] || {};
   openModal(`<h2 style="margin:0 0 10px;display:flex;gap:8px;align-items:center">${isP ? 'Provider' : 'Clinic'} contact: ${esc(name)}<span class="grow"></span><button class="iconbtn" data-act="closeModal" aria-label="Close">✕</button></h2>
     <label class="lbl" for="ceEmail">${isP ? 'Provider email' : 'Clinic email (group or front desk)'}</label><input class="fld" id="ceEmail" value="${esc(x.email)}">
-    ${isP ? `<label class="lbl" for="ceGreet">Greeting name</label><input class="fld" id="ceGreet" value="${esc(x.greet)}" placeholder="${esc(firstName(name))}">
+    ${isP ? `<label class="lbl" for="ceGreet">Greeting name</label><input class="fld" id="ceGreet" value="${esc(x.greet)}" placeholder="${esc(isDoctor(name) ? drName(name) : firstName(name))}">
       <label class="lbl" for="ceSup">Physician supervisor cc (blank uses the default)</label><input class="fld" id="ceSup" value="${esc(x.sup)}">` : ''}
     <label class="lbl" for="ceLeader">Practice leader cc</label><input class="fld" id="ceLeader" value="${esc(x.leader)}">
     <div class="row" style="margin-top:12px"><button class="btn primary" data-act="saveContact" data-kind="${kind}" data-name="${esc(name)}">Save</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
@@ -1818,7 +1906,7 @@ document.addEventListener('change', async e => {
 // ---------- Reports: Donovan's daily IR update and weekly ER report ----------
 // IR rules (from Donovan's Filtered tabs): authorization items are not controllable; everything else is,
 // shortened to a category. Anything that matches no category is an outlier and we ask once.
-const IR_CATS = ['ER/HIM/NB/Missing Demo', 'ER/HIM/NB/Missing Insurance', 'ER/HIM/NB/Provider Out of Network', 'ER/HIM/NB/Missing / Non-Covered Dx', 'Incomplete Chart', 'Missing Signature'];
+const IR_CATS = ['ER/HIM/NB/Missing Demo', 'ER/HIM/NB/Missing Insurance', 'ER/HIM/NB/Provider Out of Network', 'ER/HIM/NB/Missing / Non-Covered Dx', 'Incomplete Chart', 'Missing Signature', 'Missing Signature - BH Master'];
 const IR_RULES = [
   [/^\W*ER\s*\/\s*HIM\s*\/\s*NB\s*\/\s*Auth/i, null],
   [/^\W*ER\s*\/\s*HIM\s*\/\s*NB\s*\/\s*Missing\s*Demo/i, 'ER/HIM/NB/Missing Demo'],
@@ -2236,7 +2324,7 @@ async function uploadPart(part, file, prior, opts = {}){
     const ids = Object.keys(S.notes); if (ids.length){ busy(true, 'Carrying notes over…'); try { await writeNotes(ids, [rawName]); } catch (e){ console.error(e); } }
     await scanSources(); busy(false);
     await buildIR(part);
-    if (merged) toast('ok', `From ${esc(prior.name)}: ${merged.notes} status${merged.notes === 1 ? '' : 'es'} / notes, ${merged.rc} reclassification${merged.rc === 1 ? '' : 's'} and ${merged.pv} provider change${merged.pv === 1 ? '' : 's'} carried into ${part}${merged.gone ? `; ${merged.gone} no longer on the report` : ''}${merged.newerHere ? `; kept ${merged.newerHere} newer note${merged.newerHere === 1 ? '' : 's'} already here` : ''}.`);
+    if (merged) toast('ok', `From ${esc(prior.name)}: ${merged.notes} status${merged.notes === 1 ? '' : 'es'} / notes, ${merged.rc} reclassification${merged.rc === 1 ? '' : 's'} and ${merged.pv} provider change${merged.pv === 1 ? '' : 's'} carried into ${part}${merged.gone ? `; ${merged.gone} no longer on the report` : ''}${merged.newerHere ? `; kept ${merged.newerHere} newer note${merged.newerHere === 1 ? '' : 's'} already here` : ''}${merged.cfg ? '; contacts and email settings carried over' : ''}.`);
     return true;
   } catch (e){ busy(false); toast('bad', esc(e.message || e)); console.error(e); return false; }
 }
@@ -2538,7 +2626,7 @@ function openFull(){
 }
 
 // ---------- update notice: the build stamps APP_BUILD and version.json; an open panel compares them ----------
-const APP_BUILD = 'e35b533cb8';
+const APP_BUILD = 'e9f1aaf226';
 function checkUpdate(){
   if (APP_BUILD.startsWith('__') || S._upd || Date.now() - (S._updAt || 0) < 60000) return; // unbuilt source, already shown, or checked in the last minute
   S._updAt = Date.now();
