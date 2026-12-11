@@ -1,6 +1,13 @@
 {
   "updates": [
     {
+      "id": "2026-12-11-carry-everything",
+      "date": "2026-12-11",
+      "bullets": [
+        "Changed: Everything saved for the workbook now comes forward to the next day, through the Morning update or Merge notes file as before: every setting, the list of people, and the Sent marks on reminders. Nothing new to do."
+      ]
+    },
+    {
       "id": "2026-12-11-dr-contacts-bh",
       "date": "2026-12-11",
       "bullets": [

@@ -662,7 +662,18 @@ function OfficeStore(){
       return { values: await this.readSheet(pick), sheets: names, sheet: pick };
     },
     getDoc(k){ try { return Office.context.document.settings.get(k); } catch { return null; } },
-    setDoc(k, v){ return new Promise(res => { try { Office.context.document.settings.set(k, v); Office.context.document.settings.saveAsync(() => res()); } catch { res(); } }); },
+    setDoc(k, v){ return new Promise(res => { try { Office.context.document.settings.set(k, v); Office.context.document.settings.saveAsync(() => res()); } catch { res(); } }).then(() => { if (['irCfg', 'irSent', 'irUsers'].includes(k)) backupSoon(); }); },
+    // our very hidden IR Settings tab, rewritten whole; text format so Excel never turns a piece of JSON into a number or formula
+    async writeHidden(name, values){
+      S._selfWriteAt = Date.now();
+      return xl(async ctx => {
+        let ws = ctx.workbook.worksheets.getItemOrNullObject(name); await ctx.sync();
+        if (ws.isNullObject) ws = ctx.workbook.worksheets.add(name);
+        ws.visibility = Excel.SheetVisibility.veryHidden; ws.getRange().clear();
+        const r = ws.getRangeByIndexes(0, 0, values.length, values[0].length); r.numberFormat = values.map(row => row.map(() => '@')); r.values = values.map(row => row.map(String));
+        await ctx.sync();
+      });
+    },
     // every tab's name, row count and first rows (to recognise IR / ER exports)
     async sheetsInfo(){
       return xl(async ctx => {
@@ -856,6 +867,7 @@ async function reload0(quiet){
     const d = await S.store.load(auto ? (latest ? latest.sheet : 'Filtered') : S.cfg.sheet, fresh);
     bootStep(S.store.remote ? 0 : 2, S.store.remote ? 'Connected' : d.values ? `${d.sheet}: ${Math.max(0, d.values.length - 1)} rows` : 'No worklist tab yet');
     if (S.store.remote) loadCfg(); // full-screen window: use the panel's saved settings
+    else if (!S._bkDone){ S._bkDone = true; backupSoon(); } // today's workbook holds everything for tomorrow, even if nothing changes
     S.notes = Object.assign({}, S.store.getDoc('irNotes') || {});
     S.reclass = Object.assign({}, S.store.getDoc('irReclass') || {}); S._rcTo = null;
     S.reprov = Object.assign({}, S.store.getDoc('irReprov') || {}); S._pvTo = null;
@@ -920,7 +932,7 @@ function render(){
 function errHTML(){
   return `<div class="card"><h2>Can't read the data</h2><div class="msg bad">${esc(S.loadErr)}</div>
     <div class="small muted">The tracker reads the tab named in Settings and expects the headers in row 1 (columns can start in C).</div>
-    ${S.sheets?.length ? `<label class="lbl" for="pickSheet">Read a different tab</label><div class="row"><select class="fld" id="pickSheet" style="max-width:320px">${S.sheets.map(n => `<option ${n === S.cfg.sheet ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select><button class="btn primary" data-act="useSheet">Use this tab</button></div>` : ''}
+    ${S.sheets?.length ? `<label class="lbl" for="pickSheet">Read a different tab</label><div class="row"><select class="fld" id="pickSheet" style="max-width:320px">${S.sheets.filter(n => n !== CFG_TAB).map(n => `<option ${n === S.cfg.sheet ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select><button class="btn primary" data-act="useSheet">Use this tab</button></div>` : ''}
     <div class="row" style="margin-top:10px"><button class="btn" data-act="refresh">Try again</button>${isAdmin() ? `<button class="btn primary" data-act="tab" data-v="rep">Go to Reports</button>` : ''}</div></div>`;
 }
 
@@ -1192,7 +1204,8 @@ const NOTES_HDR = ['Incident ID', 'MRN', 'Clinic', 'Provider', 'Description', 'S
 const RC_HDR = ['Saved At', 'Saved By', 'Incident ID', 'MRN', 'Clinic', 'Provider', 'Original Category', 'Previous', 'Reclassified As', 'Portal Description'];
 const PV_TAB = 'IR Provider Changes';
 const PV_HDR = ['Saved At', 'Saved By', 'Incident ID', 'MRN', 'Clinic', 'Description', 'Original Provider', 'Previous Provider', 'Reassigned To'];
-const OWN_TABS = [NOTES_TAB, RC_TAB, PV_TAB];
+const CFG_TAB = 'IR Settings'; // very hidden: everything saved for the workbook, for the next day
+const OWN_TABS = [NOTES_TAB, RC_TAB, PV_TAB, CFG_TAB];
 const newer = (a, b) => !b || String(a.at || '') > String(b.at || '');
 const rcK = (id, cat) => id + '|' + cat;
 function rcIndex(){ const m = new Map(); for (const r of Object.values(S.reclass)) if (r.to) m.set(rcK(r.id, dispCat(r.to)), r); return (S._rcTo = m); }
@@ -1339,15 +1352,22 @@ function carryIds(){
   const ids = [...live].filter(id => { const n = noteRec(id); const st = statusOf(id); return n && st !== CLEARED && (n.note || n.flag || st !== 'Needs review'); });
   return { live, ids, rcs: Object.values(S.reclass).filter(r => live.has(r.id)), pvs: Object.values(S.reprov).filter(r => live.has(r.id)) };
 }
-// ----- settings ride along: provider / clinic contacts and email settings come forward with the notes -----
-// Settings live in each workbook, so a new day's workbook started empty. They're read back from yesterday's workbook
-// (its saved add-in settings) or from the IR Settings tab of the notes file. Anything already set in this workbook stays.
-const CFG_TAB = 'IR Settings', CFG_HDR = ['Setting', 'Part', 'Value'];
-const CFG_CARRY = ['providers', 'clinics', 'ccAlways', 'ccClinic', 'supDefault', 'signoff', 'provIntro', 'clinicIntro', 'disclaimer', 'rptTo', 'rptCc', 'rptSubject', 'erIntro', 'erKeep', 'codify', 'focusKw', 'ctrl', 'route', 'rename', 'irDecide', 'facs', 'dir', 'dirAt', 'dirName'];
+// ----- everything saved for the workbook rides along: all settings, the people list and sent marks -----
+// Settings live in each workbook, so a new day's workbook started empty. They're kept on a very hidden IR Settings tab
+// (rewritten after every change) and in the notes file, and come back with the Morning update or Merge notes file.
+// Only the day's own load state (which tab, when updated) stays behind. Anything already set in this workbook stays.
+const CFG_HDR = ['Setting', 'Part', 'Value'], CFG_SKIP = ['sheet', 'updAt', 'updFrom'];
 function cfgRows(){ // JSON per setting, split under Excel's 32,767-character cell limit
-  const rows = [CFG_HDR];
-  for (const k of CFG_CARRY){ if (S.cfg[k] === undefined) continue; const j = JSON.stringify(S.cfg[k]); for (let i = 0, n = 1; i < j.length; i += 30000, n++) rows.push([k, n, j.slice(i, i + 30000)]); }
+  const cfg = S.store.getDoc('irCfg') || S.cfg || {}, rows = [CFG_HDR];
+  const put = (k, val) => { const j = JSON.stringify(val); for (let i = 0, n = 1; i < j.length; i += 30000, n++) rows.push([k, n, j.slice(i, i + 30000)]); };
+  for (const k of Object.keys(cfg)) if (!CFG_SKIP.includes(k) && cfg[k] !== undefined) put(k, cfg[k]);
+  put('_users', S.store.getDoc('irUsers') || []); put('_sent', S.store.getDoc('irSent') || S.sent || {});
   return rows;
+}
+let _bkT = null;
+function backupSoon(){
+  if (!S.store.writeHidden) return; clearTimeout(_bkT);
+  _bkT = setTimeout(() => { S.store.writeHidden(CFG_TAB, cfgRows()).catch(e => console.warn('IR Settings tab not written', e)); }, 2000);
 }
 function readCfgTab(v){
   const hi = findHeader(v, ['setting', 'part', 'value']); if (hi < 0) return null;
@@ -1356,9 +1376,10 @@ function readCfgTab(v){
   const out = {}; for (const [k, ps] of Object.entries(parts)){ try { out[k] = JSON.parse(ps.sort((a, b) => a[0] - b[0]).map(p => p[1]).join('')); } catch {} }
   return Object.keys(out).length ? out : null;
 }
-// a saved workbook keeps the add-in's settings in xl/webextensions/webextension*.xml as <we:property name="irCfg" value="(JSON)"/>
+// fallback for a workbook saved before the tab existed: its add-in settings in xl/webextensions/webextension*.xml
 const xmlDecode = s => s.replace(/&(#x[0-9a-f]+|#\d+|quot|amp|lt|gt|apos);/gi, (m, e) => e[0] === '#' ? String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : +e.slice(1)) : ({ quot: '"', amp: '&', lt: '<', gt: '>', apos: "'" })[e.toLowerCase()]);
 function readCfgDoc(buf){
+  const out = {};
   try {
     const z = XLSX.CFB.read(new Uint8Array(buf), { type: 'array' });
     for (const p of z.FullPaths || []){
@@ -1367,38 +1388,45 @@ function readCfgDoc(buf){
       const xml = new TextDecoder().decode(f.content);
       for (const m of xml.matchAll(/<(?:\w+:)?property\b([^>]*)>/g)){
         const at = n => { const a = m[1].match(new RegExp('\\b' + n + '="([^"]*)"')); return a ? xmlDecode(a[1]) : null; };
-        if (at('name') !== 'irCfg') continue;
-        let c = JSON.parse(at('value') || 'null'); if (typeof c === 'string') c = JSON.parse(c);
-        if (c && typeof c === 'object') return c;
+        const key = { irCfg: '', irUsers: '_users', irSent: '_sent' }[at('name')]; if (key === undefined) continue;
+        try { let c = JSON.parse(at('value') || 'null'); if (typeof c === 'string') c = JSON.parse(c); if (!c || typeof c !== 'object') continue; if (key) out[key] = c; else Object.assign(out, c); } catch {}
       }
     }
   } catch (e){ console.warn('settings not read from file', e); }
-  return null;
+  return Object.keys(out).length ? out : null;
 }
 // fills what this workbook doesn't have; contacts field by field, and a field typed here by hand is never replaced
-function mergeCfg(inc){
+async function mergeCfg(inc){
   if (!inc || typeof inc !== 'object') return 0;
   const c = S.cfg; let n = 0; const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  for (const bag of ['providers', 'clinics']){
-    const cur = Object.assign({}, c[bag]);
-    for (const [name, x] of Object.entries(inc[bag] || {})){
-      if (!x || typeof x !== 'object') continue;
-      const h = Object.assign({}, cur[name]), man = Object.assign({}, h.manual), xman = x.manual || {}; let got = false;
-      for (const [f, v] of Object.entries(x)){
-        if (f === 'manual' || v === '' || v == null) continue;
-        const empty = h[f] === undefined || h[f] === '' || h[f] === null;
-        if (empty || (!man[f] && xman[f] && !same(h[f], v))){ h[f] = v; if (xman[f]) man[f] = true; got = true; }
+  const blank = v => v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
+  for (const [k, iv] of Object.entries(inc)){
+    if (CFG_SKIP.includes(k) || k === '_users' || k === '_sent' || k === 'dirAt' || k === 'dirName' || blank(iv)) continue;
+    if (k === 'providers' || k === 'clinics'){
+      const cur = Object.assign({}, c[k]);
+      for (const [name, x] of Object.entries(iv)){
+        if (!x || typeof x !== 'object') continue;
+        const h = Object.assign({}, cur[name]), man = Object.assign({}, h.manual), xman = x.manual || {}; let got = false;
+        for (const [f, v] of Object.entries(x)){
+          if (f === 'manual' || v === '' || v == null) continue;
+          if (blank(h[f]) || (!man[f] && xman[f] && !same(h[f], v))){ h[f] = v; if (xman[f]) man[f] = true; got = true; }
+        }
+        if (got){ if (Object.keys(man).length) h.manual = man; cur[name] = h; n++; }
       }
-      if (got){ if (Object.keys(man).length) h.manual = man; cur[name] = h; n++; }
-    }
-    c[bag] = cur;
+      c[k] = cur;
+    } else if (k === 'facs' && Array.isArray(iv)){ const u = [...new Set([...knownFacs(), ...iv])].sort(byName); if (u.length !== knownFacs().length){ c.facs = u; n++; } }
+    else if (k === 'dir' && Array.isArray(iv)){ if (!(c.dir || []).length || String(inc.dirAt || '') > String(c.dirAt || '')){ c.dir = iv; c.dirAt = inc.dirAt; c.dirName = inc.dirName; n++; } }
+    else if (typeof iv === 'object' && !Array.isArray(iv) && !Array.isArray(DEFAULTS[k]) && DEFAULTS[k] !== null){ const m = Object.assign({}, iv, c[k]); if (!same(m, c[k])){ c[k] = m; n++; } } // ctrl, route, rename, irDecide…
+    else if ((blank(c[k]) || same(c[k], DEFAULTS[k])) && !same(c[k], iv)){ c[k] = iv; n++; } // cc lists, messages, sign-off, codify, highlights…
   }
-  for (const k of ['ctrl', 'route', 'rename', 'irDecide']){ const m = Object.assign({}, inc[k] || {}, c[k]); if (!same(m, c[k])){ c[k] = m; n++; } }
-  if (Array.isArray(inc.facs)){ const u = [...new Set([...knownFacs(), ...inc.facs])].sort(byName); if (u.length !== knownFacs().length){ c.facs = u; n++; } }
-  if (Array.isArray(inc.dir) && inc.dir.length && (!(c.dir || []).length || String(inc.dirAt || '') > String(c.dirAt || ''))){ c.dir = inc.dir; c.dirAt = inc.dirAt; c.dirName = inc.dirName; n++; }
-  for (const k of ['ccAlways', 'ccClinic', 'supDefault', 'signoff', 'provIntro', 'clinicIntro', 'disclaimer', 'rptTo', 'rptCc', 'rptSubject', 'erIntro', 'erKeep', 'codify', 'focusKw']){
-    if (inc[k] === undefined || inc[k] === null || inc[k] === '') continue;
-    const v = c[k]; if ((v === undefined || v === null || v === '' || same(v, DEFAULTS[k])) && !same(v, inc[k])){ c[k] = inc[k]; n++; }
+  if (Array.isArray(inc._users) && inc._users.length){ // the people list
+    const cur = W.list(S.store.getDoc('irUsers')), next = W.list(cur.concat(inc._users));
+    if (next.length > cur.length){ await S.store.setDoc('irUsers', next); S.users = next; n++; }
+  }
+  if (inc._sent && typeof inc._sent === 'object'){ // reminder "Sent" marks: newest wins
+    const cur = Object.assign({}, S.store.getDoc('irSent') || S.sent || {}); let got = false;
+    for (const [k, v] of Object.entries(inc._sent)) if (v && String(v) > String(cur[k] || '')){ cur[k] = v; got = true; }
+    if (got){ S.sent = cur; await S.store.setDoc('irSent', cur); n++; }
   }
   return n;
 }
@@ -1430,7 +1458,7 @@ async function mergeNotes(file, live){
     inc = inc || readCfgDoc(buf); // a worked workbook: its own saved settings
     if (!Object.keys(notes).length && !Object.keys(rcs).length && !Object.keys(pvs).length && !inc) throw new Error(`${file.name} has no notes in it. Use yesterday's worked IR workbook (Incident ID, Status and Notes columns) or the IR Notes file from the EOD email.`);
     live = live || new Set(S.rows.map(r => r.id).filter(Boolean)); const onReport = id => !live.size || live.has(id);
-    const res = { notes: 0, newerHere: 0, gone: 0, rc: 0, pv: 0, cfg: mergeCfg(inc) }; const ids = [], rcList = [], pvList = [];
+    const res = { notes: 0, newerHere: 0, gone: 0, rc: 0, pv: 0, cfg: await mergeCfg(inc) }; const ids = [], rcList = [], pvList = [];
     if (res.cfg) try { await saveCfg(); } catch (e){ console.error(e); }
     for (const [id, r] of Object.entries(notes)){
       if (!onReport(id)){ res.gone++; continue; }
@@ -2626,7 +2654,7 @@ function openFull(){
 }
 
 // ---------- update notice: the build stamps APP_BUILD and version.json; an open panel compares them ----------
-const APP_BUILD = 'e9f1aaf226';
+const APP_BUILD = '6d0341ab2f';
 function checkUpdate(){
   if (APP_BUILD.startsWith('__') || S._upd || Date.now() - (S._updAt || 0) < 60000) return; // unbuilt source, already shown, or checked in the last minute
   S._updAt = Date.now();
