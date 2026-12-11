@@ -1,6 +1,15 @@
 {
   "updates": [
     {
+      "id": "2026-12-11-dr-contacts-bh",
+      "date": "2026-12-11",
+      "bullets": [
+        "Changed: Reminder emails to MDs and DOs always open \"Hi Dr. Last name\", even if a first name was saved as the greeting.",
+        "New: Provider and clinic emails, cc lists, the provider directory and other email settings now carry into the next day with the notes, from yesterday's workbook or the IR Notes file. Anything already set in today's workbook stays.",
+        "New: Missing Signature - BH Master is a choice when reclassifying an item. It goes to the provider's reminder email."
+      ]
+    },
+    {
       "id": "2026-11-13-am-diff-only",
       "date": "2026-11-13",
       "bullets": [
